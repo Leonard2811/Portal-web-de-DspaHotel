@@ -232,6 +232,106 @@ def complete_profile(request):
     return render(request, 'core/complete_profile.html')
 
 
+def _is_hotel_staff(user):
+    """Retorna True si el usuario pertenece al personal del hotel."""
+    return user.is_staff or user.is_superuser or hasattr(user, 'staffprofile')
+
+
+@login_required
+def client_profile(request):
+    """Permite únicamente a los clientes ver y modificar su perfil."""
+    if _is_hotel_staff(request.user):
+        messages.warning(request, 'Esta sección es exclusiva para clientes del portal.')
+        return redirect('staff_dashboard')
+
+    from reservations.models import Customer
+    customer = Customer.objects.filter(user=request.user).first()
+
+    if request.method == 'POST':
+        first_name = request.POST.get('first_name', '').strip()
+        last_name = request.POST.get('last_name', '').strip()
+        email = request.POST.get('email', '').strip()
+        id_document = request.POST.get('id_document', '').strip()
+        phone = request.POST.get('phone', '').strip()
+        birth_date_str = request.POST.get('birth_date', '').strip()
+        address = request.POST.get('address', '').strip()
+
+        errors = []
+        if not first_name or not last_name:
+            errors.append('El nombre y el apellido son obligatorios.')
+        if not email or '@' not in email:
+            errors.append('Debe ingresar un correo electrónico válido.')
+        if not id_document:
+            errors.append('La cédula o pasaporte es obligatoria.')
+        if not phone:
+            errors.append('El teléfono es obligatorio.')
+        if not address:
+            errors.append('La dirección es obligatoria.')
+
+        birth_date_obj = None
+        if not birth_date_str:
+            errors.append('La fecha de nacimiento es obligatoria.')
+        else:
+            try:
+                birth_date_obj = datetime.strptime(birth_date_str, '%Y-%m-%d').date()
+            except ValueError:
+                errors.append('La fecha de nacimiento no tiene un formato válido.')
+
+        if errors:
+            for err in errors:
+                messages.error(request, err)
+            context = {
+                'customer': customer,
+                'form_data': {
+                    'first_name': first_name,
+                    'last_name': last_name,
+                    'email': email,
+                    'id_document': id_document,
+                    'phone': phone,
+                    'birth_date': birth_date_str,
+                    'address': address,
+                },
+            }
+            return render(request, 'core/profile.html', context)
+
+        request.user.first_name = first_name
+        request.user.last_name = last_name
+        request.user.email = email
+        request.user.save()
+
+        if customer:
+            customer.id_document = id_document
+            customer.phone = phone
+            customer.birth_date = birth_date_obj
+            customer.address = address
+            customer.save()
+        else:
+            Customer.objects.create(
+                user=request.user,
+                id_document=id_document,
+                phone=phone,
+                birth_date=birth_date_obj,
+                address=address,
+            )
+
+        messages.success(request, 'Perfil actualizado exitosamente.')
+        return redirect('client_profile')
+
+    context = {
+        'customer': customer,
+        'form_data': {
+            'first_name': request.user.first_name,
+            'last_name': request.user.last_name,
+            'email': request.user.email,
+            'id_document': customer.id_document if customer else '',
+            'phone': customer.phone if customer else '',
+            'birth_date': customer.birth_date.strftime('%Y-%m-%d') if customer and customer.birth_date else '',
+            'address': customer.address if customer else '',
+        },
+    }
+    return render(request, 'core/profile.html', context)
+
+
 def check_hotel_availability(check_in_date: str, check_out_date: str, adults: int = 1) -> str:
     """Busca disponibilidad de habitaciones en el hotel D'Spa para las fechas dadas.
     Args:

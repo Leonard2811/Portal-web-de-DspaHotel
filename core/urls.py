@@ -17,6 +17,7 @@ urlpatterns = [
     path('location/', views.location, name='location'),
     path('register/', views.register, name='register'),
     path('complete-profile/', views.complete_profile, name='complete_profile'),
+    path('profile/', views.client_profile, name='client_profile'),
     path('login/', auth_views.LoginView.as_view(template_name='core/login.html'), name='login'),
     path('logout/', auth_views.LogoutView.as_view(), name='logout'),
     
