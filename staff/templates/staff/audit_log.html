@@ -84,7 +84,8 @@
 .badge-create_user, .badge-event_created { background: #d4edda; color: #155724; }
 .badge-edit_user, .badge-event_read { background: #cce5ff; color: #004085; }
 .badge-room_update { background: #e8daef; color: #4a235a; }
-.badge-backup_created, .badge-backup_restored { background: #d5f5e3; color: #1e8449; }
+.badge-backup_created, .badge-backup_restored, .badge-backup_auto { background: #d5f5e3; color: #1e8449; }
+.badge-backup_uploaded, .badge-backup_schedule_updated { background: #d6eaf8; color: #1b4f72; }
 .empty-state {
     text-align: center;
     padding: 3rem 2rem;
@@ -141,6 +142,7 @@
                 <label for="user">Usuario</label>
                 <select name="user" id="user" class="form-select">
                     <option value="">Todos los usuarios</option>
+                    <option value="system" {% if user_filter == 'system' %}selected{% endif %}>Sistema (Automático)</option>
                     {% for staff_user in staff_users %}
                     <option value="{{ staff_user.id }}" {% if user_filter == staff_user.id|stringformat:"d" %}selected{% endif %}>
                         {{ staff_user.get_full_name|default:staff_user.username }}

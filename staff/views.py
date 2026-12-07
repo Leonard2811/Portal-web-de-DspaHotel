@@ -7,8 +7,15 @@ from django.http import JsonResponse, FileResponse
 from django.db.models import Count, Sum, Q
 from reservations.models import Reservation, PaymentProof, Customer, ServiceReservation, ServicePaymentProof, EventInquiry
 from core.models import Room
-from .models import StaffProfile, AuditLog
-from datetime import datetime, date
+from .models import StaffProfile, AuditLog, BackupSettings
+from .backup_scheduler import (
+    get_backup_dir,
+    is_valid_backup_filename,
+    validate_sqlite_file,
+    create_sqlite_backup,
+    check_and_run_scheduled_backup,
+)
+from datetime import datetime, date, timedelta
 from django.core.mail import EmailMultiAlternatives
 from django.conf import settings
 from django.template.loader import render_to_string
@@ -20,7 +27,7 @@ from pathlib import Path
 
 def log_audit(request, action, description):
     """Registrar una acción en el historial de auditoría"""
-    ip = request.META.get('HTTP_X_FORWARDED_FOR', request.META.get('REMOTE_ADDR', ''))
+    ip = (request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR', '') or '').strip()
     if ',' in ip:
         ip = ip.split(',')[0].strip()
     AuditLog.objects.create(
@@ -337,7 +344,21 @@ def _send_service_email(request, reservation, payment, action, notes=''):
             logo_image.add_header('Content-ID', '<logo>')
             msg.attach(logo_image)
 
-    msg.send(fail_silently=False)
+    try:
+        msg.send(fail_silently=False)
+    except Exception:
+        messages.warning(request, 'La acción se completó, pero no se pudo enviar el correo de notificación al cliente.')
+
+
+def _format_payment_audit_description(status_label, customer, concept, amount, notes=''):
+    """Genera una descripción legible para auditoría con el nombre del cliente y sin IDs técnicos."""
+    user = customer.user
+    client_name = user.get_full_name().strip() or user.username
+    desc = f'{status_label} del cliente {client_name} ({concept}, monto: ${amount}).'
+    clean_notes = (notes or '').strip()
+    if clean_notes:
+        desc += f' Nota: {clean_notes}'
+    return desc
 
 
 @can_edit_services_required
@@ -349,24 +370,34 @@ def verify_service_payment(request, payment_id):
         action = request.POST.get('action')
         notes = request.POST.get('staff_notes', '')
         payment.staff_notes = notes
+        svc_res = payment.service_reservation
+        concept = f'{svc_res.get_service_category_display()} - {svc_res.service_name}'
 
         if action == 'verify':
             payment.verification_status = 'verified'
             payment.save()
-            payment.service_reservation.status = 'confirmed'
-            payment.service_reservation.save()
-            messages.success(request, f'Pago verificado. Reserva de servicio #{payment.service_reservation.id} confirmada.')
-            log_audit(request, 'service_verify', f'Pago de servicio #{payment.id} verificado. Reserva #{payment.service_reservation.id} confirmada.')
-            _send_service_email(request, payment.service_reservation, payment, 'verify')
+            svc_res.status = 'confirmed'
+            svc_res.save()
+            messages.success(request, f'Pago verificado. Reserva de servicio #{svc_res.id} confirmada.')
+            log_audit(
+                request,
+                'service_verify',
+                _format_payment_audit_description('Pago confirmado', svc_res.customer, concept, payment.amount, notes),
+            )
+            _send_service_email(request, svc_res, payment, 'verify')
 
         elif action == 'reject':
             payment.verification_status = 'rejected'
             payment.save()
-            payment.service_reservation.status = 'pending'
-            payment.service_reservation.save()
-            messages.warning(request, f'Pago rechazado para Reserva de servicio #{payment.service_reservation.id}.')
-            log_audit(request, 'service_reject', f'Pago de servicio #{payment.id} rechazado. Reserva #{payment.service_reservation.id}.')
-            _send_service_email(request, payment.service_reservation, payment, 'reject', notes)
+            svc_res.status = 'pending'
+            svc_res.save()
+            messages.warning(request, f'Pago rechazado para Reserva de servicio #{svc_res.id}.')
+            log_audit(
+                request,
+                'service_reject',
+                _format_payment_audit_description('Pago rechazado', svc_res.customer, concept, payment.amount, notes),
+            )
+            _send_service_email(request, svc_res, payment, 'reject', notes)
 
         return redirect('staff_service_detail', reservation_id=payment.service_reservation.id)
 
@@ -501,17 +532,27 @@ def verify_payment(request, payment_id):
         action = request.POST.get('action')
         notes = request.POST.get('staff_notes', '')
         payment.staff_notes = notes
+        reservation = payment.reservation
+        concept = (
+            f'Habitación {reservation.room.room_number} - {reservation.room.get_room_type_display()}'
+            if reservation.room
+            else reservation.get_service_type_display()
+        )
 
         if action == 'verify':
             payment.verification_status = 'verified'
             payment.save()
-            payment.reservation.status = 'confirmed'
-            payment.reservation.save()
-            if payment.reservation.room:
-                payment.reservation.room.status = 'reserved'
-                payment.reservation.room.save()
-            messages.success(request, f'Pago verificado. Reservación #{payment.reservation.id} confirmada.')
-            log_audit(request, 'verify_payment', f'Pago #{payment.id} verificado. Reservación #{payment.reservation.id} confirmada.')
+            reservation.status = 'confirmed'
+            reservation.save()
+            if reservation.room:
+                reservation.room.status = 'reserved'
+                reservation.room.save()
+            messages.success(request, f'Pago verificado. Reservación #{reservation.id} confirmada.')
+            log_audit(
+                request,
+                'verify_payment',
+                _format_payment_audit_description('Pago confirmado', reservation.customer, concept, payment.amount, notes),
+            )
             
             # Enviar correo de confirmación
             customer_email = payment.reservation.customer.user.email
@@ -544,15 +585,22 @@ def verify_payment(request, payment_id):
                         logo_image.add_header('Content-ID', '<logo>')
                         msg.attach(logo_image)
                         
-                msg.send(fail_silently=False)
+                try:
+                    msg.send(fail_silently=False)
+                except Exception:
+                    messages.warning(request, 'La acción se completó, pero no se pudo enviar el correo de notificación al cliente.')
 
         elif action == 'reject':
             payment.verification_status = 'rejected'
             payment.save()
-            payment.reservation.status = 'pending'
-            payment.reservation.save()
-            messages.warning(request, f'Pago rechazado para Reservación #{payment.reservation.id}.')
-            log_audit(request, 'reject_payment', f'Pago #{payment.id} rechazado. Reservación #{payment.reservation.id}.')
+            reservation.status = 'pending'
+            reservation.save()
+            messages.warning(request, f'Pago rechazado para Reservación #{reservation.id}.')
+            log_audit(
+                request,
+                'reject_payment',
+                _format_payment_audit_description('Pago rechazado', reservation.customer, concept, payment.amount, notes),
+            )
             
             # Enviar correo de rechazo
             customer_email = payment.reservation.customer.user.email
@@ -584,7 +632,10 @@ def verify_payment(request, payment_id):
                         logo_image.add_header('Content-ID', '<logo>')
                         msg.attach(logo_image)
                         
-                msg.send(fail_silently=False)
+                try:
+                    msg.send(fail_silently=False)
+                except Exception:
+                    messages.warning(request, 'La acción se completó, pero no se pudo enviar el correo de notificación al cliente.')
 
         return redirect('staff_reservation_detail', reservation_id=payment.reservation.id)
 
@@ -908,8 +959,10 @@ def audit_log_view(request):
 
     if action_filter:
         logs = logs.filter(action=action_filter)
-    if user_filter:
-        logs = logs.filter(user__id=user_filter)
+    if user_filter == 'system':
+        logs = logs.filter(user__isnull=True)
+    elif user_filter and user_filter.isdigit():
+        logs = logs.filter(user__id=int(user_filter))
     if date_from:
         logs = logs.filter(timestamp__date__gte=date_from)
     if date_to:
@@ -935,28 +988,45 @@ def audit_log_view(request):
 # Solo accesible por el superusuario
 # ============================================================
 
+def _parse_backup_entry(file_path):
+    """Extrae metadatos visuales (origen, fecha, tamaño) de un archivo de respaldo."""
+    stem = file_path.stem
+    if stem.startswith('db_backup_auto_'):
+        origin = 'Automático'
+        date_part = stem.replace('db_backup_auto_', '', 1)
+    elif stem.startswith('db_backup_upload_'):
+        origin = 'Importado'
+        date_part = stem.replace('db_backup_upload_', '', 1)
+    elif stem.startswith('db_pre_restore_'):
+        origin = 'Seguridad'
+        date_part = stem.replace('db_pre_restore_', '', 1)
+    else:
+        origin = 'Manual'
+        date_part = stem.replace('db_backup_', '', 1)
+
+    date_token = '_'.join(date_part.split('_')[:2])
+    try:
+        file_date = datetime.strptime(date_token, '%Y%m%d_%H%M%S')
+    except ValueError:
+        file_date = datetime.fromtimestamp(file_path.stat().st_mtime)
+
+    size_mb = file_path.stat().st_size / (1024 * 1024)
+    return {
+        'name': file_path.name,
+        'size': f'{size_mb:.2f} MB',
+        'date': file_date,
+        'origin': origin,
+    }
+
+
 @superuser_required
 def backup_database(request):
-    """Vista principal de respaldos y crear nuevo respaldo"""
-    backup_dir = Path(settings.BASE_DIR) / 'backups'
+    """Vista principal de respaldos, programación automática y creación manual"""
+    backup_dir = get_backup_dir()
 
     if request.method == 'POST':
-        backup_dir.mkdir(exist_ok=True)
-        db_path = settings.DATABASES['default']['NAME']
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_name = f'db_backup_{timestamp}.sqlite3'
-        backup_path = backup_dir / backup_name
-
         try:
-            if Path(str(db_path)).exists():
-                shutil.copy2(str(db_path), str(backup_path))
-            else:
-                # Fallback para bases de datos SQLite en memoria
-                import sqlite3
-                conn = sqlite3.connect(str(backup_path))
-                conn.execute("CREATE TABLE IF NOT EXISTS _backup_meta (created_at TIMESTAMP)")
-                conn.close()
-
+            backup_name, _ = create_sqlite_backup(prefix='db_backup_')
             log_audit(request, 'backup_created', f'Respaldo de base de datos creado: {backup_name}')
             messages.success(request, f'Respaldo creado exitosamente: {backup_name}')
         except Exception as e:
@@ -964,46 +1034,168 @@ def backup_database(request):
 
         return redirect('backup_restore')
 
+    # Verificar si corresponde ejecutar un respaldo automático pendiente
+    check_and_run_scheduled_backup()
+
+    backup_settings = BackupSettings.objects.first()
+    if not backup_settings:
+        backup_settings = BackupSettings.objects.create()
+
+    next_auto_backup = None
+    if backup_settings.is_enabled and backup_settings.last_auto_backup:
+        next_auto_backup = backup_settings.last_auto_backup + timedelta(minutes=backup_settings.interval_minutes)
+
+    preset_values = [val for val, _ in BackupSettings.INTERVAL_CHOICES]
+    is_custom_interval = backup_settings.interval_minutes not in preset_values
+
+    custom_value = backup_settings.interval_minutes
+    custom_unit = 'minutes'
+    if backup_settings.interval_minutes >= 1440 and backup_settings.interval_minutes % 1440 == 0:
+        custom_value = backup_settings.interval_minutes // 1440
+        custom_unit = 'days'
+    elif backup_settings.interval_minutes >= 60 and backup_settings.interval_minutes % 60 == 0:
+        custom_value = backup_settings.interval_minutes // 60
+        custom_unit = 'hours'
+
     # Listar respaldos existentes
     backups = []
     if backup_dir.exists():
         for f in sorted(backup_dir.glob('db_backup_*.sqlite3'), reverse=True):
-            size_mb = f.stat().st_size / (1024 * 1024)
-            try:
-                file_date = datetime.strptime(f.stem.replace('db_backup_', ''), '%Y%m%d_%H%M%S')
-            except ValueError:
-                file_date = datetime.fromtimestamp(f.stat().st_mtime)
-            backups.append({
-                'name': f.name,
-                'size': f'{size_mb:.2f} MB',
-                'date': file_date,
-            })
+            backups.append(_parse_backup_entry(f))
 
     # También listar los respaldos de seguridad (pre-restore)
     safety_backups = []
     if backup_dir.exists():
         for f in sorted(backup_dir.glob('db_pre_restore_*.sqlite3'), reverse=True):
-            size_mb = f.stat().st_size / (1024 * 1024)
-            safety_backups.append({
-                'name': f.name,
-                'size': f'{size_mb:.2f} MB',
-                'date': datetime.fromtimestamp(f.stat().st_mtime),
-            })
+            safety_backups.append(_parse_backup_entry(f))
 
     context = {
         'backups': backups,
         'safety_backups': safety_backups,
+        'backup_settings': backup_settings,
+        'interval_choices': BackupSettings.INTERVAL_CHOICES,
+        'is_custom_interval': is_custom_interval,
+        'custom_value': custom_value,
+        'custom_unit': custom_unit,
+        'next_auto_backup': next_auto_backup,
     }
     return render(request, 'staff/backup_restore.html', context)
 
 
 @superuser_required
+def update_backup_schedule(request):
+    """Configurar la frecuencia y activación de respaldos automáticos"""
+    if request.method == 'POST':
+        is_enabled = request.POST.get('is_enabled') == 'on'
+        preset_interval = request.POST.get('preset_interval', '1440')
+
+        interval_minutes = None
+        if preset_interval == 'custom':
+            try:
+                custom_value = int(request.POST.get('custom_value', '0'))
+            except (TypeError, ValueError):
+                custom_value = 0
+            custom_unit = request.POST.get('custom_unit', 'hours')
+
+            if custom_value < 1:
+                messages.error(request, 'El valor personalizado debe ser mayor o igual a 1.')
+                return redirect('backup_restore')
+
+            multiplier = {'minutes': 1, 'hours': 60, 'days': 1440}.get(custom_unit, 60)
+            interval_minutes = custom_value * multiplier
+            if interval_minutes > 525600:
+                messages.error(request, 'El intervalo máximo permitido es de 365 días.')
+                return redirect('backup_restore')
+        else:
+            try:
+                interval_minutes = int(preset_interval)
+            except (TypeError, ValueError):
+                interval_minutes = 0
+
+            if interval_minutes < 1:
+                messages.error(request, 'Seleccione una frecuencia de respaldo válida.')
+                return redirect('backup_restore')
+
+        config = BackupSettings.objects.first() or BackupSettings.objects.create()
+        config.is_enabled = is_enabled
+        config.interval_minutes = interval_minutes
+        config.save()
+
+        estado_txt = 'activado' if is_enabled else 'desactivado'
+        log_audit(
+            request,
+            'backup_schedule_updated',
+            f'Respaldo automático {estado_txt} ({config.interval_display}).',
+        )
+        messages.success(
+            request,
+            f'Programación guardada: respaldo automático {estado_txt} ({config.interval_display}).',
+        )
+
+    return redirect('backup_restore')
+
+
+@superuser_required
+def upload_backup(request):
+    """Subir e importar un archivo de respaldo SQLite descargado previamente"""
+    if request.method == 'POST':
+        uploaded_file = request.FILES.get('backup_file')
+        if not uploaded_file:
+            messages.error(request, 'Debe seleccionar un archivo de base de datos (.sqlite3 o .db).')
+            return redirect('backup_restore')
+
+        original_name = uploaded_file.name.lower()
+        if not (original_name.endswith('.sqlite3') or original_name.endswith('.db')):
+            messages.error(request, 'Formato no válido. Solo se permiten archivos .sqlite3 o .db.')
+            return redirect('backup_restore')
+
+        backup_dir = get_backup_dir()
+        import uuid
+        temp_path = backup_dir / f'.tmp_upload_{uuid.uuid4().hex}.sqlite3'
+
+        try:
+            with open(temp_path, 'wb+') as dest:
+                for chunk in uploaded_file.chunks():
+                    dest.write(chunk)
+
+            if not validate_sqlite_file(temp_path):
+                temp_path.unlink(missing_ok=True)
+                messages.error(request, 'El archivo seleccionado no es una base de datos SQLite 3 válida o está dañado.')
+                return redirect('backup_restore')
+
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            final_name = f'db_backup_upload_{timestamp}.sqlite3'
+            final_path = backup_dir / final_name
+            counter = 1
+            while final_path.exists():
+                final_name = f'db_backup_upload_{timestamp}_{counter}.sqlite3'
+                final_path = backup_dir / final_name
+                counter += 1
+
+            temp_path.replace(final_path)
+            log_audit(
+                request,
+                'backup_uploaded',
+                f'Archivo de respaldo importado: {final_name} (original: {uploaded_file.name})',
+            )
+            messages.success(
+                request,
+                f'Respaldo "{final_name}" agregado exitosamente a la lista de respaldos disponibles.',
+            )
+        except Exception as e:
+            temp_path.unlink(missing_ok=True)
+            messages.error(request, f'Error al importar el archivo de respaldo: {str(e)}')
+
+    return redirect('backup_restore')
+
+
+@superuser_required
 def download_backup(request, filename):
     """Descargar un archivo de respaldo"""
-    backup_dir = Path(settings.BASE_DIR) / 'backups'
+    backup_dir = get_backup_dir()
     file_path = backup_dir / filename
 
-    if not file_path.exists() or not (filename.startswith('db_backup_') or filename.startswith('db_pre_restore_')):
+    if not is_valid_backup_filename(filename) or not file_path.exists():
         messages.error(request, 'El archivo de respaldo no existe.')
         return redirect('backup_restore')
 
@@ -1014,10 +1206,10 @@ def download_backup(request, filename):
 def delete_backup(request, filename):
     """Eliminar un archivo de respaldo"""
     if request.method == 'POST':
-        backup_dir = Path(settings.BASE_DIR) / 'backups'
+        backup_dir = get_backup_dir()
         file_path = backup_dir / filename
 
-        if file_path.exists() and (filename.startswith('db_backup_') or filename.startswith('db_pre_restore_')):
+        if is_valid_backup_filename(filename) and file_path.exists():
             file_path.unlink()
             log_audit(request, 'backup_deleted', f'Respaldo eliminado: {filename}')
             messages.success(request, f'Respaldo "{filename}" eliminado exitosamente.')
@@ -1032,21 +1224,17 @@ def restore_database(request):
     """Restaurar la base de datos desde un respaldo"""
     if request.method == 'POST':
         filename = request.POST.get('filename', '')
-        backup_dir = Path(settings.BASE_DIR) / 'backups'
+        backup_dir = get_backup_dir()
         backup_path = backup_dir / filename
         db_path = Path(str(settings.DATABASES['default']['NAME']))
 
-        if not backup_path.exists() or not (filename.startswith('db_backup_') or filename.startswith('db_pre_restore_')):
+        if not is_valid_backup_filename(filename) or not backup_path.exists():
             messages.error(request, 'El archivo de respaldo no existe.')
             return redirect('backup_restore')
 
         try:
             # Crear respaldo de seguridad antes de restaurar
-            backup_dir.mkdir(exist_ok=True)
-            safety_name = f'db_pre_restore_{datetime.now().strftime("%Y%m%d_%H%M%S")}.sqlite3'
-            safety_path = backup_dir / safety_name
-            if db_path.exists():
-                shutil.copy2(str(db_path), str(safety_path))
+            safety_name, _ = create_sqlite_backup(prefix='db_pre_restore_')
 
             # Cerrar conexiones activas
             from django.db import connections

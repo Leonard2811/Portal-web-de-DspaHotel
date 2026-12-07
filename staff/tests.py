@@ -1,13 +1,21 @@
 import os
 import shutil
+import sqlite3
+import tempfile
 from pathlib import Path
-from datetime import datetime, date
-from django.test import TestCase, Client
+from datetime import datetime, date, timedelta
+from unittest.mock import patch
+from django.test import TestCase, Client, override_settings
 from django.urls import reverse
 from django.contrib.auth.models import User, Group
 from django.conf import settings
-from staff.models import StaffProfile, AuditLog
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
+from core.models import Room
+from reservations.models import Customer, Reservation, PaymentProof, ServiceReservation, ServicePaymentProof, EventInquiry
+from staff.models import StaffProfile, AuditLog, BackupSettings
 from staff.views import log_audit, _get_user_role
+from staff.backup_scheduler import check_and_run_scheduled_backup
 
 
 class StaffFeatureTests(TestCase):
@@ -294,3 +302,271 @@ class StaffFeatureTests(TestCase):
         self.assertContains(response, 'Reservaciones de Spa & Gym')
         self.assertNotContains(response, 'Gestión de Habitaciones')
         self.assertNotContains(response, 'Gestión de Usuarios')
+
+    # ========================================================
+    # 5. PRUEBAS DE RESPALDO PROGRAMADO Y CARGA DE ARCHIVO BD
+    # ========================================================
+    def test_backup_schedule_preset_and_custom(self):
+        """Super Admin puede activar y elegir cada cuánto tiempo hacer respaldos automáticos"""
+        self.client.login(username='admin_test', password='password123')
+
+        # Guardar intervalo predefinido (Cada 6 horas = 360 min)
+        resp_preset = self.client.post(reverse('update_backup_schedule'), {
+            'is_enabled': 'on',
+            'preset_interval': '360',
+        }, follow=True)
+        self.assertEqual(resp_preset.status_code, 200)
+        self.assertContains(resp_preset, 'Programación guardada')
+
+        cfg = BackupSettings.objects.first()
+        self.assertTrue(cfg.is_enabled)
+        self.assertEqual(cfg.interval_minutes, 360)
+
+        # Guardar intervalo personalizado (2 días = 2880 min)
+        resp_custom = self.client.post(reverse('update_backup_schedule'), {
+            'is_enabled': 'on',
+            'preset_interval': 'custom',
+            'custom_value': '2',
+            'custom_unit': 'days',
+        }, follow=True)
+        self.assertEqual(resp_custom.status_code, 200)
+        cfg.refresh_from_db()
+        self.assertEqual(cfg.interval_minutes, 2880)
+
+        last_log = AuditLog.objects.first()
+        self.assertEqual(last_log.action, 'backup_schedule_updated')
+
+    def test_scheduled_backup_runs_when_due(self):
+        """El programador crea el respaldo automático solo cuando está activo y vence el intervalo"""
+        cfg = BackupSettings.objects.create(is_enabled=False, interval_minutes=60)
+        self.assertIsNone(check_and_run_scheduled_backup())
+
+        # Activar sin último respaldo previo -> debe ejecutarse de inmediato
+        cfg.is_enabled = True
+        cfg.save()
+        created_name = check_and_run_scheduled_backup()
+        self.assertIsNotNone(created_name)
+        self.assertTrue(created_name.startswith('db_backup_auto_'))
+        self.assertTrue((self.backup_dir / created_name).exists())
+
+        # Si se llama inmediatamente de nuevo, no debe duplicar antes de tiempo
+        self.assertIsNone(check_and_run_scheduled_backup())
+
+        # Simular que ya pasó el intervalo de 60 minutos
+        cfg.refresh_from_db()
+        cfg.last_auto_backup = timezone.now() - timedelta(minutes=65)
+        cfg.save()
+        second_name = check_and_run_scheduled_backup()
+        self.assertIsNotNone(second_name)
+        self.assertTrue((self.backup_dir / second_name).exists())
+
+        last_log = AuditLog.objects.filter(action='backup_auto').first()
+        self.assertIsNotNone(last_log)
+
+    def test_upload_valid_sqlite_backup_file(self):
+        """Super Admin puede subir un archivo .sqlite3 válido y verlo listado como Importado"""
+        self.client.login(username='admin_test', password='password123')
+
+        fd, tmp_name = tempfile.mkstemp(suffix='.sqlite3')
+        os.close(fd)
+        try:
+            conn = sqlite3.connect(tmp_name)
+            conn.execute('CREATE TABLE test_table (id INTEGER PRIMARY KEY, name TEXT)')
+            conn.execute("INSERT INTO test_table (name) VALUES ('dspa')")
+            conn.commit()
+            conn.close()
+
+            with open(tmp_name, 'rb') as f:
+                uploaded = SimpleUploadedFile('respaldo_descargado.sqlite3', f.read(), content_type='application/octet-stream')
+
+            resp = self.client.post(reverse('upload_backup'), {'backup_file': uploaded}, follow=True)
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, 'agregado exitosamente')
+            self.assertContains(resp, 'db_backup_upload_')
+            self.assertContains(resp, 'Importado')
+
+            last_log = AuditLog.objects.first()
+            self.assertEqual(last_log.action, 'backup_uploaded')
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+
+    def test_upload_invalid_backup_file_rejected(self):
+        """Rechaza archivos que no sean SQLite 3 válidos o tengan extensión incorrecta"""
+        self.client.login(username='admin_test', password='password123')
+
+        fake_sqlite = SimpleUploadedFile('falso.sqlite3', b'esto no es una base de datos sqlite', content_type='application/octet-stream')
+        resp_fake = self.client.post(reverse('upload_backup'), {'backup_file': fake_sqlite}, follow=True)
+        self.assertEqual(resp_fake.status_code, 200)
+        self.assertContains(resp_fake, 'no es una base de datos SQLite 3 válida')
+
+        wrong_ext = SimpleUploadedFile('archivo.txt', b'SQLite format 3\x00texto', content_type='text/plain')
+        resp_ext = self.client.post(reverse('upload_backup'), {'backup_file': wrong_ext}, follow=True)
+        self.assertEqual(resp_ext.status_code, 200)
+        self.assertContains(resp_ext, 'Formato no válido')
+
+    def test_non_superuser_blocked_from_schedule_and_upload(self):
+        """Usuarios no superadministradores no pueden programar respaldos ni subir archivos"""
+        self.client.login(username='encargado_test', password='password123')
+
+        resp_sched = self.client.post(reverse('update_backup_schedule'), {'is_enabled': 'on', 'preset_interval': '60'}, follow=True)
+        self.assertTrue(any('administrador principal' in m.message.lower() for m in resp_sched.context['messages']))
+
+        fake_file = SimpleUploadedFile('test.sqlite3', b'dummy', content_type='application/octet-stream')
+        resp_up = self.client.post(reverse('upload_backup'), {'backup_file': fake_file}, follow=True)
+        self.assertTrue(any('administrador principal' in m.message.lower() for m in resp_up.context['messages']))
+
+    # ========================================================
+    # 6. PRUEBA INTEGRAL DE LOS 23 TIPOS DE ACCIÓN DE AUDITORÍA
+    # ========================================================
+    def test_all_audit_action_types_work_including_payment_rejection(self):
+        """Verifica que todas las acciones reales (incluyendo rechazar pagos) se registran y filtran en auditoría"""
+        temp_media = tempfile.mkdtemp()
+        try:
+            with override_settings(MEDIA_ROOT=temp_media):
+                customer = Customer.objects.create(
+                    user=self.cliente,
+                    phone='0414-0000000',
+                    address='Lechería',
+                    id_document='V-12345678',
+                    birth_date=date(1990, 1, 1),
+                )
+                room = Room.objects.create(
+                    room_type='deluxe',
+                    room_number='999',
+                    floor=1,
+                    description='Habitación prueba',
+                    detailed_description='Detalle prueba',
+                    price_per_night=110,
+                )
+                res_verify = Reservation.objects.create(
+                    customer=customer, service_type='room', room=room,
+                    check_in=date.today(), check_out=date.today() + timedelta(days=1),
+                    total_price=110, status='payment_uploaded',
+                )
+                pay_verify = PaymentProof.objects.create(
+                    reservation=res_verify, amount=110,
+                    proof_image=SimpleUploadedFile('v.jpg', b'img', content_type='image/jpeg'),
+                )
+                res_reject = Reservation.objects.create(
+                    customer=customer, service_type='room', room=room,
+                    check_in=date.today() + timedelta(days=2), check_out=date.today() + timedelta(days=3),
+                    total_price=110, status='payment_uploaded',
+                )
+                pay_reject = PaymentProof.objects.create(
+                    reservation=res_reject, amount=110,
+                    proof_image=SimpleUploadedFile('r.jpg', b'img', content_type='image/jpeg'),
+                )
+
+                svc_verify = ServiceReservation.objects.create(
+                    customer=customer, service_category='spa', service_name='Masaje',
+                    price=30, preferred_date=date.today(), status='payment_uploaded',
+                )
+                svc_pay_verify = ServicePaymentProof.objects.create(
+                    service_reservation=svc_verify, amount=30,
+                    proof_image=SimpleUploadedFile('sv.jpg', b'img', content_type='image/jpeg'),
+                )
+                svc_reject = ServiceReservation.objects.create(
+                    customer=customer, service_category='gym', service_name='Mensualidad',
+                    price=65, preferred_date=date.today(), status='payment_uploaded',
+                )
+                svc_pay_reject = ServicePaymentProof.objects.create(
+                    service_reservation=svc_reject, amount=65,
+                    proof_image=SimpleUploadedFile('sr.jpg', b'img', content_type='image/jpeg'),
+                )
+
+                # 1-2. login & logout
+                self.client.login(username='admin_test', password='password123')
+                self.client.post(reverse('logout'))
+                self.client.login(username='admin_test', password='password123')
+
+                # 3-6. verify_payment, reject_payment, service_verify, service_reject (simulando fallo SMTP)
+                with patch('django.core.mail.EmailMultiAlternatives.send', side_effect=OSError('SMTP offline')):
+                    r1 = self.client.post(reverse('verify_payment', args=[pay_verify.id]), {'action': 'verify', 'staff_notes': 'OK'})
+                    self.assertEqual(r1.status_code, 302)
+                    r2 = self.client.post(reverse('verify_payment', args=[pay_reject.id]), {'action': 'reject', 'staff_notes': 'Comprobante ilegible'})
+                    self.assertEqual(r2.status_code, 302)
+                    r3 = self.client.post(reverse('verify_service_payment', args=[svc_pay_verify.id]), {'action': 'verify', 'staff_notes': 'OK'})
+                    self.assertEqual(r3.status_code, 302)
+                    r4 = self.client.post(reverse('verify_service_payment', args=[svc_pay_reject.id]), {'action': 'reject', 'staff_notes': 'Monto errado'})
+                    self.assertEqual(r4.status_code, 302)
+
+                pay_reject.refresh_from_db()
+                res_reject.refresh_from_db()
+                self.assertEqual(pay_reject.verification_status, 'rejected')
+                self.assertEqual(res_reject.status, 'pending')
+
+                verify_log = AuditLog.objects.filter(action='verify_payment').first()
+                reject_log = AuditLog.objects.filter(action='reject_payment').first()
+                svc_verify_log = AuditLog.objects.filter(action='service_verify').first()
+                svc_reject_log = AuditLog.objects.filter(action='service_reject').first()
+                self.assertIn('Pago confirmado del cliente Pedro Cliente', verify_log.description)
+                self.assertNotIn('#', verify_log.description)
+                self.assertIn('Pago rechazado del cliente Pedro Cliente', reject_log.description)
+                self.assertNotIn('#', reject_log.description)
+                self.assertIn('Pago confirmado del cliente Pedro Cliente', svc_verify_log.description)
+                self.assertIn('Pago rechazado del cliente Pedro Cliente', svc_reject_log.description)
+
+                # 7-8. update_status & delete_reservation
+                self.client.post(reverse('update_reservation_status', args=[res_verify.id]), {'status': 'completed'})
+                self.client.post(reverse('delete_reservation', args=[res_reject.id]))
+
+                # 9-10. service_status & service_delete
+                self.client.post(reverse('update_service_status', args=[svc_verify.id]), {'status': 'completed'})
+                self.client.post(reverse('delete_service_reservation', args=[svc_reject.id]))
+
+                # 11. room_update
+                self.client.post(reverse('room_management'), {'room_id': room.id, 'status': 'maintenance', 'sales_channel': 'puerta'})
+
+                # 12-14. create_user, edit_user, delete_user
+                self.client.post(reverse('create_user'), {
+                    'username': 'nuevo_staff', 'password': 'password123',
+                    'first_name': 'Nuevo', 'last_name': 'Staff', 'email': 'nuevo@test.com', 'role': 'recepcionista',
+                })
+                created_u = User.objects.get(username='nuevo_staff')
+                self.client.post(reverse('edit_user', args=[created_u.id]), {
+                    'first_name': 'Editado', 'last_name': 'Staff', 'email': 'nuevo@test.com', 'role': 'encargado_reservas',
+                })
+                self.client.post(reverse('delete_user', args=[created_u.id]))
+
+                # 15-17. event_created, event_read, event_deleted
+                self.client.post(reverse('create_event_inquiry_staff'), {
+                    'name': 'Evento Test', 'email': 'ev@test.com', 'phone': '0414-123',
+                    'event_type': 'wedding', 'salon_preference': 'vip',
+                    'estimated_guests': '50', 'preferred_date': date.today().strftime('%Y-%m-%d'), 'message': 'Prueba',
+                })
+                inq = EventInquiry.objects.first()
+                self.client.post(reverse('mark_event_read', args=[inq.id]), {'action': 'respond'})
+                self.client.post(reverse('delete_event_inquiry', args=[inq.id]))
+
+                # 18-23. backup_created, backup_schedule_updated, backup_auto, backup_uploaded, backup_restored, backup_deleted
+                self.client.post(reverse('backup_restore'))
+                self.client.post(reverse('update_backup_schedule'), {'is_enabled': 'on', 'preset_interval': '60'})
+                auto_name = check_and_run_scheduled_backup()
+                self.assertIsNotNone(auto_name)
+
+                fd, tmp_db = tempfile.mkstemp(suffix='.sqlite3')
+                os.close(fd)
+                conn = sqlite3.connect(tmp_db)
+                conn.execute('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+                conn.close()
+                with open(tmp_db, 'rb') as f:
+                    self.client.post(reverse('upload_backup'), {
+                        'backup_file': SimpleUploadedFile('subido.sqlite3', f.read(), content_type='application/octet-stream'),
+                    })
+                os.unlink(tmp_db)
+
+                self.client.post(reverse('restore_database'), {'filename': auto_name})
+                self.client.post(reverse('delete_backup', args=[auto_name]))
+
+                # Verificar que TODOS los códigos de ACTION_CHOICES se registraron y se filtran en /staff/audit/
+                recorded = set(AuditLog.objects.values_list('action', flat=True))
+                expected = {code for code, _ in AuditLog.ACTION_CHOICES}
+                self.assertEqual(expected - recorded, set(), f"Faltaron acciones en auditoría: {expected - recorded}")
+
+                for action_code, action_label in AuditLog.ACTION_CHOICES:
+                    resp = self.client.get(reverse('audit_log'), {'action': action_code})
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertContains(resp, action_label)
+        finally:
+            shutil.rmtree(temp_media, ignore_errors=True)

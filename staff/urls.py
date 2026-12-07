@@ -30,6 +30,8 @@ urlpatterns = [
 
     # Respaldo y Restauración (solo superusuario)
     path('backup/', views.backup_database, name='backup_restore'),
+    path('backup/schedule/', views.update_backup_schedule, name='update_backup_schedule'),
+    path('backup/upload/', views.upload_backup, name='upload_backup'),
     path('backup/download/<str:filename>/', views.download_backup, name='download_backup'),
     path('backup/delete/<str:filename>/', views.delete_backup, name='delete_backup'),
     path('backup/restore/', views.restore_database, name='restore_database'),

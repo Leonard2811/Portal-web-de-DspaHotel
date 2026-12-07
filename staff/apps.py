@@ -8,3 +8,5 @@ class StaffConfig(AppConfig):
 
     def ready(self):
         import staff.signals  # noqa: F401
+        from .backup_scheduler import start_backup_scheduler
+        start_backup_scheduler()

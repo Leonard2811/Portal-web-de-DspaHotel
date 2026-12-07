@@ -141,7 +141,107 @@
         </p>
     </div>
 
-    <!-- Respaldos manuales -->
+    <!-- Programación Automática + Importar Respaldo -->
+    <div class="row g-4 mb-4">
+        <!-- Respaldo Automático Programado -->
+        <div class="col-lg-7">
+            <div class="backup-card h-100 mb-0">
+                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                    <h5 class="mb-0"><i class="fas fa-clock me-2 text-primary"></i>Respaldo Automático Programado</h5>
+                    {% if backup_settings.is_enabled %}
+                    <span class="badge bg-success rounded-pill px-3 py-2">
+                        <i class="fas fa-check-circle me-1"></i>Activo ({{ backup_settings.interval_display }})
+                    </span>
+                    {% else %}
+                    <span class="badge bg-secondary rounded-pill px-3 py-2">
+                        <i class="fas fa-pause-circle me-1"></i>Inactivo
+                    </span>
+                    {% endif %}
+                </div>
+
+                <form method="POST" action="{% url 'update_backup_schedule' %}">
+                    {% csrf_token %}
+                    <div class="form-check form-switch mb-3">
+                        <input class="form-check-input" type="checkbox" role="switch" id="is_enabled" name="is_enabled" {% if backup_settings.is_enabled %}checked{% endif %}>
+                        <label class="form-check-label fw-semibold" for="is_enabled">
+                            Realizar respaldos automáticos periódicamente
+                        </label>
+                    </div>
+
+                    <div class="row g-2 align-items-end mb-3">
+                        <div class="col-md-6">
+                            <label for="preset_interval" class="form-label small fw-semibold">¿Cada cuánto tiempo?</label>
+                            <select name="preset_interval" id="preset_interval" class="form-select" onchange="toggleCustomInterval()">
+                                {% for val, label in interval_choices %}
+                                <option value="{{ val }}" {% if not is_custom_interval and backup_settings.interval_minutes == val %}selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                                <option value="custom" {% if is_custom_interval %}selected{% endif %}>Personalizado...</option>
+                            </select>
+                        </div>
+
+                        <div class="col-md-3 custom-interval-field" id="customValueGroup" style="{% if not is_custom_interval %}display:none;{% endif %}">
+                            <label for="custom_value" class="form-label small fw-semibold">Cada</label>
+                            <input type="number" name="custom_value" id="custom_value" class="form-control" min="1" value="{{ custom_value|default:1 }}">
+                        </div>
+                        <div class="col-md-3 custom-interval-field" id="customUnitGroup" style="{% if not is_custom_interval %}display:none;{% endif %}">
+                            <label for="custom_unit" class="form-label small fw-semibold">Unidad</label>
+                            <select name="custom_unit" id="custom_unit" class="form-select">
+                                <option value="minutes" {% if custom_unit == 'minutes' %}selected{% endif %}>Minutos</option>
+                                <option value="hours" {% if custom_unit == 'hours' %}selected{% endif %}>Horas</option>
+                                <option value="days" {% if custom_unit == 'days' %}selected{% endif %}>Días</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="p-2 rounded bg-light border small text-muted mb-3">
+                        <div>
+                            <i class="fas fa-history me-1"></i>
+                            <strong>Último respaldo automático:</strong>
+                            {% if backup_settings.last_auto_backup %}
+                                {{ backup_settings.last_auto_backup|date:"d/m/Y H:i:s" }}
+                            {% else %}
+                                Ninguno ejecutado aún
+                            {% endif %}
+                        </div>
+                        {% if next_auto_backup %}
+                        <div class="mt-1">
+                            <i class="fas fa-calendar-check me-1 text-success"></i>
+                            <strong>Próximo respaldo estimado:</strong> {{ next_auto_backup|date:"d/m/Y H:i:s" }}
+                        </div>
+                        {% endif %}
+                    </div>
+
+                    <button type="submit" class="btn btn-outline-custom btn-sm">
+                        <i class="fas fa-save me-1"></i>Guardar Programación
+                    </button>
+                </form>
+            </div>
+        </div>
+
+        <!-- Subir / Importar Archivo de Respaldo -->
+        <div class="col-lg-5">
+            <div class="backup-card h-100 mb-0">
+                <h5><i class="fas fa-file-upload me-2 text-success"></i>Agregar Archivo de Respaldo</h5>
+                <p class="text-muted small mb-3">
+                    Si descargaste anteriormente un archivo <code>.sqlite3</code> o <code>.db</code> de la base de datos, puedes subirlo aquí para agregarlo a la lista y restaurarlo cuando lo necesites.
+                </p>
+
+                <form method="POST" action="{% url 'upload_backup' %}" enctype="multipart/form-data">
+                    {% csrf_token %}
+                    <div class="mb-3">
+                        <label for="backup_file" class="form-label small fw-semibold">Archivo de Base de Datos (.sqlite3 / .db)</label>
+                        <input type="file" name="backup_file" id="backup_file" class="form-control" accept=".sqlite3,.db" required>
+                        <small class="text-muted">El sistema verificará que el archivo sea una base de datos SQLite válida antes de guardarlo.</small>
+                    </div>
+                    <button type="submit" class="btn btn-create-backup btn-sm w-100">
+                        <i class="fas fa-upload me-2"></i>Agregar Respaldo a la Lista
+                    </button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Respaldos manuales y automáticos -->
     <div class="backup-card">
         <h5><i class="fas fa-save me-2"></i>Respaldos Disponibles</h5>
         {% if backups %}
@@ -151,6 +251,7 @@
                     <thead>
                         <tr>
                             <th><i class="fas fa-file me-1"></i>Archivo</th>
+                            <th><i class="fas fa-tag me-1"></i>Origen</th>
                             <th><i class="fas fa-calendar me-1"></i>Fecha de Creación</th>
                             <th><i class="fas fa-weight me-1"></i>Tamaño</th>
                             <th class="text-center"><i class="fas fa-cogs me-1"></i>Acciones</th>
@@ -160,6 +261,15 @@
                         {% for backup in backups %}
                         <tr>
                             <td><code>{{ backup.name }}</code></td>
+                            <td>
+                                {% if backup.origin == 'Automático' %}
+                                <span class="badge bg-info text-dark"><i class="fas fa-clock me-1"></i>Automático</span>
+                                {% elif backup.origin == 'Importado' %}
+                                <span class="badge bg-primary"><i class="fas fa-upload me-1"></i>Importado</span>
+                                {% else %}
+                                <span class="badge bg-secondary"><i class="fas fa-hand-pointer me-1"></i>Manual</span>
+                                {% endif %}
+                            </td>
                             <td>{{ backup.date|date:"d/m/Y H:i:s" }}</td>
                             <td>{{ backup.size }}</td>
                             <td class="text-center">
@@ -361,5 +471,15 @@
     {% endif %}
     </div>
 </section>
+
+<script>
+function toggleCustomInterval() {
+    var select = document.getElementById('preset_interval');
+    var showCustom = select && select.value === 'custom';
+    document.querySelectorAll('.custom-interval-field').forEach(function(el) {
+        el.style.display = showCustom ? 'block' : 'none';
+    });
+}
+</script>
 {% endblock %}
 
