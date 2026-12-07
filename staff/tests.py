@@ -559,10 +559,23 @@ class StaffFeatureTests(TestCase):
                 self.client.post(reverse('restore_database'), {'filename': auto_name})
                 self.client.post(reverse('delete_backup', args=[auto_name]))
 
-                # Verificar que TODOS los códigos de ACTION_CHOICES se registraron y se filtran en /staff/audit/
+                # Verificar que TODOS los códigos de ACTION_CHOICES se registraron, ninguno tiene #id y se filtran en /staff/audit/
                 recorded = set(AuditLog.objects.values_list('action', flat=True))
                 expected = {code for code, _ in AuditLog.ACTION_CHOICES}
                 self.assertEqual(expected - recorded, set(), f"Faltaron acciones en auditoría: {expected - recorded}")
+
+                for entry in AuditLog.objects.all():
+                    self.assertNotIn('#', entry.description, f"Descripción con ID técnico: {entry.description}")
+
+                del_res_log = AuditLog.objects.filter(action='delete_reservation').first()
+                del_svc_log = AuditLog.objects.filter(action='service_delete').first()
+                upd_res_log = AuditLog.objects.filter(action='update_status').first()
+                upd_svc_log = AuditLog.objects.filter(action='service_status').first()
+                self.assertIn('Pedro Cliente', del_res_log.description)
+                self.assertIn('Habitación 999', del_res_log.description)
+                self.assertIn('Pedro Cliente', del_svc_log.description)
+                self.assertIn('Pedro Cliente', upd_res_log.description)
+                self.assertIn('Pedro Cliente', upd_svc_log.description)
 
                 for action_code, action_label in AuditLog.ACTION_CHOICES:
                     resp = self.client.get(reverse('audit_log'), {'action': action_code})
@@ -570,3 +583,101 @@ class StaffFeatureTests(TestCase):
                     self.assertContains(resp, action_label)
         finally:
             shutil.rmtree(temp_media, ignore_errors=True)
+
+    # ========================================================
+    # 7. PRUEBAS DE EXPORTACIÓN A PDF CON LOGO DEL HOTEL
+    # ========================================================
+    def test_superuser_can_export_all_dashboard_pdfs(self):
+        """Super Admin puede descargar todos los reportes PDF válidos y ver los botones en pantalla"""
+        customer = Customer.objects.create(
+            user=self.cliente,
+            phone='0414-1112233',
+            address='Av. Principal, Lechería',
+            id_document='V-19888777',
+            birth_date=date(1992, 4, 12),
+        )
+        room = Room.objects.create(
+            room_type='doble',
+            room_number='205',
+            floor=2,
+            description='Doble PDF',
+            detailed_description='Detalle Doble PDF',
+            price_per_night=110,
+        )
+        Reservation.objects.create(
+            customer=customer, service_type='room', room=room,
+            check_in=date.today(), check_out=date.today() + timedelta(days=2),
+            total_price=220, status='confirmed',
+        )
+        ServiceReservation.objects.create(
+            customer=customer, service_category='spa', service_name='Masaje Relajante',
+            price=30, preferred_date=date.today(), status='confirmed',
+        )
+        EventInquiry.objects.create(
+            name='Empresa PDF', email='emp@test.com', phone='0424-0001122',
+            event_type='corporate', salon_preference='vip', estimated_guests=40,
+            preferred_date=date.today(), message='Prueba PDF & Spa <test>',
+        )
+        AuditLog.objects.create(
+            user=self.superuser, action='backup_created',
+            description='Respaldo <test> & verificación', ip_address='127.0.0.1',
+        )
+
+        self.client.login(username='admin_test', password='password123')
+
+        # Verificar presencia de botones en vistas
+        for page_url, expected_pdf_url in [
+            (reverse('staff_dashboard'), reverse('export_dashboard_pdf')),
+            (reverse('staff_dashboard'), reverse('export_reservations_pdf')),
+            (reverse('staff_dashboard'), reverse('export_events_pdf')),
+            (f"{reverse('staff_dashboard')}?mode=spa_gym", reverse('export_services_pdf')),
+            (reverse('audit_log'), reverse('export_audit_pdf')),
+            (reverse('room_management'), reverse('export_rooms_pdf')),
+            (reverse('user_management'), reverse('export_users_pdf')),
+        ]:
+            page_resp = self.client.get(page_url)
+            self.assertEqual(page_resp.status_code, 200)
+            self.assertContains(page_resp, expected_pdf_url)
+
+        # Verificar que todos los endpoints devuelven PDFs válidos
+        pdf_urls = [
+            f"{reverse('export_dashboard_pdf')}?mode=rooms",
+            f"{reverse('export_dashboard_pdf')}?mode=spa_gym",
+            f"{reverse('export_reservations_pdf')}?status=confirmed",
+            f"{reverse('export_services_pdf')}?svc_cat=spa",
+            reverse('export_events_pdf'),
+            f"{reverse('export_rooms_pdf')}?floor=2",
+            reverse('export_users_pdf'),
+            f"{reverse('export_audit_pdf')}?action=backup_created",
+        ]
+        for url in pdf_urls:
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200, f"Fallo en {url}")
+            self.assertEqual(resp['Content-Type'], 'application/pdf')
+            self.assertIn('.pdf', resp['Content-Disposition'])
+            self.assertTrue(resp.content.startswith(b'%PDF-'), f"Contenido inválido en {url}")
+            self.assertGreater(len(resp.content), 1500)
+
+    def test_pdf_export_role_permissions(self):
+        """Operador Aqua no puede exportar habitaciones/eventos y solo Super Admin exporta auditoría/usuarios"""
+        self.client.login(username='aqua_test', password='password123')
+        for blocked_url in [
+            reverse('export_reservations_pdf'),
+            reverse('export_events_pdf'),
+            reverse('export_rooms_pdf'),
+            reverse('export_audit_pdf'),
+            reverse('export_users_pdf'),
+        ]:
+            resp = self.client.get(blocked_url)
+            self.assertEqual(resp.status_code, 302, f"Operador Aqua no debería acceder a {blocked_url}")
+
+        # Operador Aqua sí puede exportar servicios y su dashboard Spa & Gym
+        self.assertEqual(self.client.get(reverse('export_services_pdf')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('export_dashboard_pdf')).status_code, 200)
+
+        # Recepcionista puede exportar reportes de consulta pero no auditoría ni usuarios
+        self.client.login(username='recep_test', password='password123')
+        self.assertEqual(self.client.get(reverse('export_reservations_pdf')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('export_rooms_pdf')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('export_audit_pdf')).status_code, 302)
+        self.assertEqual(self.client.get(reverse('export_users_pdf')).status_code, 302)

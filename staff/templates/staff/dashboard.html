@@ -99,6 +99,9 @@
                 <a href="{% url 'room_management' %}" class="btn btn-outline-custom"><i class="fas fa-door-open me-2"></i>Gestionar Habitaciones</a>
                 {% endif %}
                 <a href="{% url 'user_manual' %}" class="btn btn-outline-custom"><i class="fas fa-book me-2"></i>Manual de Uso</a>
+                <a href="{% url 'export_dashboard_pdf' %}?mode={{ mode }}{% if status_filter %}&status={{ status_filter|urlencode }}{% endif %}{% if service_filter %}&service={{ service_filter|urlencode }}{% endif %}{% if svc_status_filter %}&svc_status={{ svc_status_filter|urlencode }}{% endif %}{% if svc_cat_filter %}&svc_cat={{ svc_cat_filter|urlencode }}{% endif %}" class="btn btn-outline-custom">
+                    <i class="fas fa-file-pdf me-2 text-danger"></i>Exportar PDF
+                </a>
                 {% if request.user.is_superuser %}
                 <a href="{% url 'audit_log' %}" class="btn btn-outline-custom"><i class="fas fa-history me-2"></i>Auditoría</a>
                 <a href="{% url 'backup_restore' %}" class="btn btn-outline-custom"><i class="fas fa-database me-2"></i>Respaldo BD</a>
@@ -302,6 +305,9 @@
                     {% endif %}
                 </div>
                 <div class="d-flex gap-2">
+                    <a href="{% url 'export_events_pdf' %}" class="btn btn-sm btn-outline-custom">
+                        <i class="fas fa-file-pdf me-1 text-danger"></i>Descargar PDF
+                    </a>
                     {% if not is_readonly %}
                     <button class="btn btn-sm btn-reservation" data-bs-toggle="modal" data-bs-target="#createEventInquiryModal">
                         <i class="fas fa-plus me-1"></i>Registrar Consulta
@@ -399,24 +405,29 @@
 
         <!-- All Reservations Table -->
         <div class="dashboard-card">
-            <div class="d-flex justify-content-between align-items-center mb-3">
+            <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
                 <h4><i class="fas fa-list me-2"></i>Todas las Reservaciones</h4>
                 <!-- Filters -->
-                <form method="get" class="d-flex gap-2">
-                    <input type="hidden" name="mode" value="rooms">
-                    <select name="status" class="form-select form-select-sm" onchange="this.form.submit()">
-                        <option value="">Todos los estados</option>
-                        {% for value, label in status_choices %}
-                        <option value="{{ value }}" {% if status_filter == value %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                    <select name="service" class="form-select form-select-sm" onchange="this.form.submit()">
-                        <option value="">Todos los servicios</option>
-                        {% for value, label in service_choices %}
-                        <option value="{{ value }}" {% if service_filter == value %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                </form>
+                <div class="d-flex gap-2 flex-wrap align-items-center">
+                    <form method="get" class="d-flex gap-2">
+                        <input type="hidden" name="mode" value="rooms">
+                        <select name="status" class="form-select form-select-sm" onchange="this.form.submit()">
+                            <option value="">Todos los estados</option>
+                            {% for value, label in status_choices %}
+                            <option value="{{ value }}" {% if status_filter == value %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                        <select name="service" class="form-select form-select-sm" onchange="this.form.submit()">
+                            <option value="">Todos los servicios</option>
+                            {% for value, label in service_choices %}
+                            <option value="{{ value }}" {% if service_filter == value %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </form>
+                    <a href="{% url 'export_reservations_pdf' %}?status={{ status_filter|urlencode }}&service={{ service_filter|urlencode }}" class="btn btn-sm btn-outline-custom">
+                        <i class="fas fa-file-pdf me-1 text-danger"></i>Descargar PDF
+                    </a>
+                </div>
             </div>
             <div class="table-responsive">
                 <table class="table table-custom table-hover">
@@ -637,23 +648,28 @@
 
         <!-- All Service Reservations Table -->
         <div class="dashboard-card">
-            <div class="d-flex justify-content-between align-items-center mb-3">
+            <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
                 <h4><i class="fas fa-list me-2"></i>Reservaciones de Servicios</h4>
-                <form method="get" class="d-flex gap-2">
-                    <input type="hidden" name="mode" value="spa_gym">
-                    <select name="svc_status" class="form-select form-select-sm" onchange="this.form.submit()">
-                        <option value="">Todos los estados</option>
-                        {% for value, label in svc_status_choices %}
-                        <option value="{{ value }}" {% if svc_status_filter == value %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                    <select name="svc_cat" class="form-select form-select-sm" onchange="this.form.submit()">
-                        <option value="">Todas las categorías</option>
-                        {% for value, label in svc_cat_choices %}
-                        <option value="{{ value }}" {% if svc_cat_filter == value %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                </form>
+                <div class="d-flex gap-2 flex-wrap align-items-center">
+                    <form method="get" class="d-flex gap-2">
+                        <input type="hidden" name="mode" value="spa_gym">
+                        <select name="svc_status" class="form-select form-select-sm" onchange="this.form.submit()">
+                            <option value="">Todos los estados</option>
+                            {% for value, label in svc_status_choices %}
+                            <option value="{{ value }}" {% if svc_status_filter == value %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                        <select name="svc_cat" class="form-select form-select-sm" onchange="this.form.submit()">
+                            <option value="">Todas las categorías</option>
+                            {% for value, label in svc_cat_choices %}
+                            <option value="{{ value }}" {% if svc_cat_filter == value %}selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                    </form>
+                    <a href="{% url 'export_services_pdf' %}?svc_status={{ svc_status_filter|urlencode }}&svc_cat={{ svc_cat_filter|urlencode }}" class="btn btn-sm btn-outline-custom">
+                        <i class="fas fa-file-pdf me-1 text-danger"></i>Descargar PDF
+                    </a>
+                </div>
             </div>
             <div class="table-responsive">
                 <table class="table table-custom table-hover">

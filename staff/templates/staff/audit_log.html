@@ -121,9 +121,14 @@
     <div class="container audit-container">
         <div class="audit-header">
             <h2><i class="fas fa-history me-2"></i>Historial de Auditoría</h2>
-            <a href="{% url 'staff_dashboard' %}" class="btn btn-outline-custom">
-                <i class="fas fa-arrow-left me-2"></i>Volver al Dashboard
-            </a>
+            <div class="d-flex gap-2 flex-wrap">
+                <a href="{% url 'export_audit_pdf' %}?action={{ action_filter|urlencode }}&user={{ user_filter|urlencode }}&date_from={{ date_from|urlencode }}&date_to={{ date_to|urlencode }}" class="btn btn-outline-custom">
+                    <i class="fas fa-file-pdf me-2 text-danger"></i>Descargar PDF
+                </a>
+                <a href="{% url 'staff_dashboard' %}" class="btn btn-outline-custom">
+                    <i class="fas fa-arrow-left me-2"></i>Volver al Dashboard
+                </a>
+            </div>
         </div>
 
     <!-- Filtros -->
